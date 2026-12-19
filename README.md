@@ -11,6 +11,58 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
+## Quick start
+
+Install the package so the `ai_brains` module is importable from anywhere:
+
+```
+pip install -e .
+```
+
+Configuration comes from environment variables with the `AI_BRAINS_` prefix, or from a `.env` file. Copy `.env.example` to `.env` to start; it lists every setting. With no configuration at all, AI brains stores memories in `ai_brains.db` in the current folder and runs fully offline.
+
+### REST API
+
+Every request needs an API key. Register one at startup as `key=agent` pairs, then start the server:
+
+```
+# PowerShell (bash: export AI_BRAINS_BOOTSTRAP_API_KEYS="my-key=alice")
+$env:AI_BRAINS_BOOTSTRAP_API_KEYS = "my-key=alice"
+python -m ai_brains.cli serve
+```
+
+Send the key in the `X-API-Key` header (or as `Authorization: Bearer <key>`). Interactive API docs are served at `http://127.0.0.1:8000/docs`.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/v1/ingest` | Store a message as one or more memories |
+| POST | `/v1/query` | Top-k memories for a query, with score components |
+| POST | `/v1/context` | Token-budgeted context block plus retrieval trace |
+| POST | `/v1/feedback` | Reinforce or weaken memories used in a turn |
+| POST | `/v1/forget` | Delete or archive specific memories |
+| POST | `/v1/consolidate` | Run decay over a namespace |
+| POST | `/v1/grants` | Share a namespace with another agent |
+| GET | `/v1/namespaces/{namespace}/export` | Export a namespace as JSON |
+| DELETE | `/v1/namespaces/{namespace}` | Hard-delete a namespace |
+| GET | `/health` | Liveness check (no key needed) |
+
+```
+curl -X POST http://127.0.0.1:8000/v1/ingest -H "X-API-Key: my-key" -H "Content-Type: application/json" -d "{\"content\": \"I deploy the API with Docker on port 8080.\"}"
+curl -X POST http://127.0.0.1:8000/v1/context -H "X-API-Key: my-key" -H "Content-Type: application/json" -d "{\"query\": \"how is the API deployed?\"}"
+```
+
+### Command line
+
+```
+python -m ai_brains.cli --help
+python -m ai_brains.cli ingest "I deploy the API with Docker on port 8080."
+python -m ai_brains.cli context "how is the API deployed?"
+```
+
+### PostgreSQL
+
+`docker compose up -d postgres` starts a local database. Set `AI_BRAINS_STORAGE_BACKEND=postgres` and `AI_BRAINS_POSTGRES_URL`. Set `AI_BRAINS_TEST_POSTGRES_URL` as well to run the PostgreSQL tests, which are skipped otherwise.
+
 ## Requirements
 
 | ID | Type | Requirement | Basis |

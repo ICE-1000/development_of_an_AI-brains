@@ -2,8 +2,9 @@
 #
 # Usage:
 #   docker compose up -d postgres
-#   export AIBRAINS_STORAGE_BACKEND=postgres
-#   export AIBRAINS_POSTGRES_URL=[REDACTED:connection_string]
+#   export AI_BRAINS_STORAGE_BACKEND=postgres
+#   export AI_BRAINS_POSTGRES_URL=postgresql://aibrains:change-me@localhost:5432/aibrains
+#   export AI_BRAINS_TEST_POSTGRES_URL=$AI_BRAINS_POSTGRES_URL
 #   pytest
 #
 # The credentials below are development placeholders only. Override them with
