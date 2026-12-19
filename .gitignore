@@ -8,3 +8,4 @@ dist/
 build/
 # kept out of git by NEST (secrets and local data)
 *.db
+*.egg-info/
