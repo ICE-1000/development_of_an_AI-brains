@@ -1,0 +1,63 @@
+# Local PostgreSQL service for AI brains development and backend tests.
+#
+# Usage:
+#   docker compose up -d postgres
+#   export AIBRAINS_STORAGE_BACKEND=postgres
+#   export AIBRAINS_POSTGRES_URL=[REDACTED:connection_string]
+#   pytest
+#
+# The credentials below are development placeholders only. Override them with
+# a local, untracked .env file (see .env.example). Never use them in production.
+
+name: ai-brains
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: ai-brains-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-aibrains}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+      POSTGRES_DB: ${POSTGRES_DB:-aibrains}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - ai-brains-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-aibrains} -d ${POSTGRES_DB:-aibrains}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  postgres-test:
+    image: postgres:16-alpine
+    container_name: ai-brains-postgres-test
+    profiles: ["test"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_TEST_USER:-aibrains_test}
+      POSTGRES_PASSWORD: ${POSTGRES_TEST_PASSWORD:-change-me-test}
+      POSTGRES_DB: ${POSTGRES_TEST_DB:-aibrains_test}
+    ports:
+      - "${POSTGRES_TEST_PORT:-5433}:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_TEST_USER:-aibrains_test} -d ${POSTGRES_TEST_DB:-aibrains_test}",
+        ]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+
+volumes:
+  ai-brains-pgdata:

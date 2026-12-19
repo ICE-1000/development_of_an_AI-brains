@@ -1,0 +1,384 @@
+"""SQLite-backed implementation of the ``MemoryStore`` port.
+
+This is the default storage backend for AI brains. It keeps memory items and
+their embeddings in a single local SQLite file, so memory survives process
+restarts (FR2). Embeddings are stored as packed float32 blobs together with
+the embedder id and dimension, so the embedding backend can be swapped
+without corrupting existing data (NFR3).
+
+Schema changes are applied through an ordered list of migrations. The
+current version is recorded in the ``schema_version`` table. Access grants
+and the audit log live in the same database file, but the security component
+creates and manages those tables on the connection exposed as ``conn``.
+"""
+
+from __future__ import annotations
+
+import builtins
+import json
+import sqlite3
+import threading
+from collections import Counter
+from collections.abc import Iterable, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from ai_brains.domain import MemoryItem, MemoryKind
+
+__all__ = ["SQLiteMemoryStore"]
+
+
+# Each migration is a list of SQL statements. The index in this list plus one
+# is the schema version that the migration produces. Never edit a migration
+# that has shipped: append a new one instead.
+_MIGRATIONS: tuple[tuple[str, ...], ...] = (
+    # v1: core memory table.
+    (
+        """
+        CREATE TABLE IF NOT EXISTS memory_items (
+            id               TEXT PRIMARY KEY,
+            namespace        TEXT NOT NULL,
+            kind             TEXT NOT NULL,
+            content          TEXT NOT NULL,
+            tags             TEXT NOT NULL DEFAULT '[]',
+            importance       REAL NOT NULL DEFAULT 0.5,
+            strength         REAL NOT NULL DEFAULT 1.0,
+            created_at       TEXT NOT NULL,
+            last_accessed_at TEXT NOT NULL,
+            access_count     INTEGER NOT NULL DEFAULT 0,
+            source_ref       TEXT,
+            embedding        BLOB,
+            embedding_dim    INTEGER,
+            embedder_id      TEXT NOT NULL DEFAULT '',
+            archived         INTEGER NOT NULL DEFAULT 0
+        )
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS ix_memory_items_namespace
+            ON memory_items (namespace, archived)
+        """,
+    ),
+    # v2: speed up vector loading filtered by embedder, and time-ordered listing.
+    (
+        """
+        CREATE INDEX IF NOT EXISTS ix_memory_items_ns_embedder
+            ON memory_items (namespace, embedder_id, archived)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS ix_memory_items_ns_created
+            ON memory_items (namespace, created_at)
+        """,
+    ),
+)
+
+_COLUMNS = (
+    "id",
+    "namespace",
+    "kind",
+    "content",
+    "tags",
+    "importance",
+    "strength",
+    "created_at",
+    "last_accessed_at",
+    "access_count",
+    "source_ref",
+    "embedding",
+    "embedding_dim",
+    "embedder_id",
+    "archived",
+)
+_SELECT_COLUMNS = ", ".join(_COLUMNS)
+
+
+# --------------------------------------------------------------------------- #
+# Encoding helpers
+# --------------------------------------------------------------------------- #
+
+
+def _utc(value: datetime) -> datetime:
+    """Return ``value`` as a timezone-aware UTC datetime."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _encode_dt(value: datetime) -> str:
+    return _utc(value).isoformat()
+
+
+def _decode_dt(raw: Any) -> datetime:
+    if isinstance(raw, datetime):
+        return _utc(raw)
+    return _utc(datetime.fromisoformat(str(raw)))
+
+
+def _encode_embedding(embedding: Sequence[float] | None) -> tuple[bytes | None, int | None]:
+    """Pack an embedding into float32 bytes and return it with its dimension."""
+    if embedding is None:
+        return None, None
+    arr = np.asarray(embedding, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return None, None
+    return arr.tobytes(), int(arr.size)
+
+
+def _decode_embedding(blob: Any, dim: int | None) -> np.ndarray | None:
+    """Unpack float32 bytes into a 1-D numpy array, validating the dimension."""
+    if blob is None:
+        return None
+    arr = np.frombuffer(bytes(blob), dtype=np.float32)
+    if dim is not None and arr.size != int(dim):
+        # Corrupt or truncated vector: treat as missing rather than crash retrieval.
+        return None
+    return arr.copy()
+
+
+def _encode_tags(tags: Iterable[str] | None) -> str:
+    if not tags:
+        return "[]"
+    return json.dumps([str(t) for t in tags])
+
+
+def _decode_tags(raw: Any) -> builtins.list[str]:
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, (list, tuple)):
+        return [str(t) for t in raw]
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if isinstance(value, list):
+        return [str(t) for t in value]
+    return []
+
+
+# --------------------------------------------------------------------------- #
+# Store
+# --------------------------------------------------------------------------- #
+
+
+class SQLiteMemoryStore:
+    """``MemoryStore`` implementation on top of a local SQLite database."""
+
+    def __init__(self, path: str, *, auto_migrate: bool = True) -> None:
+        self.path = str(path)
+        if self.path != ":memory:" and not self.path.startswith("file:"):
+            parent = Path(self.path).expanduser().resolve().parent
+            parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self.conn: sqlite3.Connection = sqlite3.connect(
+            self.path,
+            check_same_thread=False,
+            isolation_level=None,  # autocommit; transactions are explicit
+            uri=self.path.startswith("file:"),
+        )
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        if self.path != ":memory:":
+            self.conn.execute("PRAGMA journal_mode = WAL")
+            self.conn.execute("PRAGMA synchronous = NORMAL")
+        if auto_migrate:
+            self.migrate()
+
+    # ------------------------------------------------------------------ #
+    # Lifecycle
+    # ------------------------------------------------------------------ #
+
+    def migrate(self) -> None:
+        """Apply every pending schema migration, in order, idempotently."""
+        with self._lock:
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS schema_version ("
+                " version INTEGER PRIMARY KEY,"
+                " applied_at TEXT NOT NULL)"
+            )
+            current = self._current_version()
+            for index, statements in enumerate(_MIGRATIONS, start=1):
+                if index <= current:
+                    continue
+                self.conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for sql in statements:
+                        self.conn.execute(sql)
+                    self.conn.execute(
+                        "INSERT INTO schema_version (version, applied_at) VALUES (?, ?)",
+                        (index, _encode_dt(datetime.now(timezone.utc))),
+                    )
+                except Exception:
+                    self.conn.execute("ROLLBACK")
+                    raise
+                self.conn.execute("COMMIT")
+
+    def _current_version(self) -> int:
+        row = self.conn.execute("SELECT MAX(version) AS v FROM schema_version").fetchone()
+        return int(row["v"]) if row is not None and row["v"] is not None else 0
+
+    def schema_version(self) -> int:
+        with self._lock:
+            return self._current_version()
+
+    def close(self) -> None:
+        with self._lock:
+            self.conn.close()
+
+    def __enter__(self) -> SQLiteMemoryStore:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    # ------------------------------------------------------------------ #
+    # Row mapping
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _params(item: MemoryItem) -> dict[str, Any]:
+        blob, dim = _encode_embedding(item.embedding)
+        kind = item.kind.value if isinstance(item.kind, MemoryKind) else str(item.kind)
+        return {
+            "id": item.id,
+            "namespace": item.namespace,
+            "kind": kind,
+            "content": item.content,
+            "tags": _encode_tags(item.tags),
+            "importance": float(item.importance),
+            "strength": float(item.strength),
+            "created_at": _encode_dt(item.created_at),
+            "last_accessed_at": _encode_dt(item.last_accessed_at),
+            "access_count": int(item.access_count),
+            "source_ref": item.source_ref,
+            "embedding": blob,
+            "embedding_dim": dim,
+            "embedder_id": item.embedder_id or "",
+            "archived": 1 if item.archived else 0,
+        }
+
+    @staticmethod
+    def _row_to_item(row: sqlite3.Row | dict[str, Any]) -> MemoryItem:
+        data = dict(row)
+        vec = _decode_embedding(data.get("embedding"), data.get("embedding_dim"))
+        return MemoryItem(
+            id=str(data["id"]),
+            namespace=str(data["namespace"]),
+            kind=MemoryKind(data["kind"]),
+            content=str(data["content"]),
+            tags=_decode_tags(data.get("tags")),
+            importance=float(data["importance"]),
+            strength=float(data["strength"]),
+            created_at=_decode_dt(data["created_at"]),
+            last_accessed_at=_decode_dt(data["last_accessed_at"]),
+            access_count=int(data["access_count"]),
+            source_ref=data.get("source_ref"),
+            embedding=[float(x) for x in vec] if vec is not None else None,
+            embedder_id=str(data.get("embedder_id") or ""),
+            archived=bool(data["archived"]),
+        )
+
+    # ------------------------------------------------------------------ #
+    # MemoryStore API
+    # ------------------------------------------------------------------ #
+
+    def add(self, item: MemoryItem) -> None:
+        params = self._params(item)
+        placeholders = ", ".join(f":{c}" for c in _COLUMNS)
+        with self._lock:
+            try:
+                self.conn.execute(
+                    f"INSERT INTO memory_items ({_SELECT_COLUMNS}) VALUES ({placeholders})",
+                    params,
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(f"memory item {item.id!r} already exists") from exc
+
+    def get(self, id: str) -> MemoryItem | None:
+        with self._lock:
+            row = self.conn.execute(
+                f"SELECT {_SELECT_COLUMNS} FROM memory_items WHERE id = ?", (id,)
+            ).fetchone()
+        return self._row_to_item(row) if row is not None else None
+
+    def update(self, item: MemoryItem) -> None:
+        params = self._params(item)
+        assignments = ", ".join(f"{c} = :{c}" for c in _COLUMNS if c != "id")
+        with self._lock:
+            cur = self.conn.execute(
+                f"UPDATE memory_items SET {assignments} WHERE id = :id", params
+            )
+        if cur.rowcount == 0:
+            raise KeyError(f"memory item {item.id!r} not found")
+
+    def delete(self, id: str) -> None:
+        with self._lock:
+            self.conn.execute("DELETE FROM memory_items WHERE id = ?", (id,))
+
+    def vectors(
+        self,
+        namespaces: builtins.list[str],
+        *,
+        embedder_id: str | None = None,
+    ) -> tuple[builtins.list[str], np.ndarray]:
+        """Return ids and a 2-D float32 matrix of non-archived embeddings.
+
+        Only vectors of a single dimension are returned. When ``embedder_id`` is
+        given, only vectors produced by that embedder are considered; otherwise
+        the most common dimension wins and mismatched vectors are skipped.
+        """
+        if not namespaces:
+            return [], np.zeros((0, 0), dtype=np.float32)
+        ns_marks = ", ".join("?" for _ in namespaces)
+        sql = (
+            "SELECT id, embedding, embedding_dim FROM memory_items "
+            f"WHERE namespace IN ({ns_marks}) AND archived = 0 AND embedding IS NOT NULL"
+        )
+        args: builtins.list[Any] = list(namespaces)
+        if embedder_id is not None:
+            sql += " AND embedder_id = ?"
+            args.append(embedder_id)
+        sql += " ORDER BY id"
+        with self._lock:
+            rows = self.conn.execute(sql, args).fetchall()
+
+        decoded: builtins.list[tuple[str, np.ndarray]] = []
+        for row in rows:
+            vec = _decode_embedding(row["embedding"], row["embedding_dim"])
+            if vec is not None:
+                decoded.append((str(row["id"]), vec))
+        if not decoded:
+            return [], np.zeros((0, 0), dtype=np.float32)
+
+        dims = Counter(vec.size for _, vec in decoded)
+        target_dim = dims.most_common(1)[0][0]
+        ids = [i for i, vec in decoded if vec.size == target_dim]
+        matrix = np.vstack([vec for _, vec in decoded if vec.size == target_dim]).astype(
+            np.float32, copy=False
+        )
+        return ids, matrix
+
+    def delete_namespace(self, namespace: str) -> int:
+        with self._lock:
+            cur = self.conn.execute(
+                "DELETE FROM memory_items WHERE namespace = ?", (namespace,)
+            )
+        return int(cur.rowcount)
+
+    def count(self, namespace: str, include_archived: bool = False) -> int:
+        sql = "SELECT COUNT(*) AS n FROM memory_items WHERE namespace = ?"
+        if not include_archived:
+            sql += " AND archived = 0"
+        with self._lock:
+            row = self.conn.execute(sql, (namespace,)).fetchone()
+        return int(row["n"]) if row is not None else 0
+
+    def list(self, namespace: str, include_archived: bool = False) -> builtins.list[MemoryItem]:
+        sql = f"SELECT {_SELECT_COLUMNS} FROM memory_items WHERE namespace = ?"
+        if not include_archived:
+            sql += " AND archived = 0"
+        sql += " ORDER BY created_at, id"
+        with self._lock:
+            rows = self.conn.execute(sql, (namespace,)).fetchall()
+        return [self._row_to_item(r) for r in rows]

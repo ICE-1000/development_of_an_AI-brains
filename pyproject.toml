@@ -1,0 +1,9 @@
+[project]
+name = "ai-brains"
+version = "0.1.0"
+requires-python = ">=3.11"
+description = "AI brains is a self-hostable, model-agnostic long-term memory layer for LLM agents. The LLM stays stateless, and AI brains decides what gets written, "
+
+[tool.pytest.ini_options]
+pythonpath = [".", "src"]
+testpaths = ["tests"]
