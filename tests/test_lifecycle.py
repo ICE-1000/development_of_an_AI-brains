@@ -94,24 +94,6 @@ def _lifecycle_module() -> ModuleType:
     return pytest.importorskip("ai_brains.lifecycle")
 
 
-def _load_settings() -> Any:
-    config = pytest.importorskip("ai_brains.config")
-    for name in ("get_settings", "load_settings"):
-        factory = getattr(config, name, None)
-        if callable(factory):
-            try:
-                return factory()
-            except Exception:  # pragma: no cover - defensive
-                pass
-    cls = getattr(config, "Settings", None)
-    if cls is not None:
-        try:
-            return cls()
-        except Exception:  # pragma: no cover - defensive
-            pass
-    pytest.skip("could not build settings for lifecycle component")
-
-
 def _find_policy(module: ModuleType) -> Any:
     for name, obj in vars(module).items():
         if inspect.isclass(obj) and "Policy" in name and obj.__module__ == module.__name__:
@@ -135,49 +117,29 @@ def _positional_params(func: Callable[..., Any]) -> list[inspect.Parameter]:
     ]
 
 
-def _build_lifecycle(store: Any, now: datetime) -> Any:
-    module = _lifecycle_module()
-    method_names = {"consolidate", "run_consolidation", "apply_feedback", "feedback", "record_feedback"}
-    candidates = []
-    for name, obj in vars(module).items():
-        if not inspect.isclass(obj) or obj.__module__ != module.__name__:
-            continue
-        if any(hasattr(obj, m) for m in method_names):
-            candidates.append(obj)
-    if not candidates:
-        pytest.skip("no lifecycle class with consolidate/feedback methods found")
+class _Lifecycle:
+    """Binds the lifecycle components to one store.
 
-    for cls in candidates:
-        kwargs: dict[str, Any] = {}
-        ok = True
-        for param in _positional_params(cls.__init__):
-            lname = param.name.lower()
-            if lname in ("store", "memory_store", "repo", "repository", "memories"):
-                kwargs[param.name] = store
-            elif lname in ("settings", "config", "cfg"):
-                kwargs[param.name] = _load_settings()
-            elif "policy" in lname:
-                policy = _find_policy(module)
-                if policy is None and param.default is inspect.Parameter.empty:
-                    ok = False
-                    break
-                if policy is not None:
-                    kwargs[param.name] = policy
-            elif lname in ("clock", "now_fn", "time_fn", "now_provider"):
-                kwargs[param.name] = lambda: now
-            elif param.default is inspect.Parameter.empty:
-                if lname in ("audit", "audit_log", "auditor", "embedder", "llm"):
-                    kwargs[param.name] = None
-                else:
-                    ok = False
-                    break
-        if not ok:
-            continue
-        try:
-            return cls(**kwargs)
-        except Exception:
-            continue
-    pytest.skip("could not construct lifecycle component")
+    ``ForgettingPolicy`` takes the store on each consolidation call, while
+    ``FeedbackService`` holds it. This facade gives the tests one object with
+    ``consolidate`` and ``apply_feedback``, backed by the real components.
+    """
+
+    def __init__(self, store: Any, action: str | None = None) -> None:
+        module = _lifecycle_module()
+        self.store = store
+        self.policy = module.ForgettingPolicy() if action is None else module.ForgettingPolicy(action=action)
+        self.feedback_service = module.FeedbackService(store=store)
+
+    def consolidate(self, namespace: str, now: datetime | None = None, dry_run: bool = False) -> Any:
+        return self.policy.consolidate(self.store, namespace, now=now, dry_run=dry_run)
+
+    def apply_feedback(self, memory_ids: list[str], positive: bool, now: datetime | None = None) -> Any:
+        return self.feedback_service.apply(memory_ids, positive, now=now)
+
+
+def _build_lifecycle(store: Any, now: datetime, action: str | None = None) -> Any:
+    return _Lifecycle(store, action)
 
 
 def _find_callable(owners: list[Any], names: tuple[str, ...]) -> Callable[..., Any] | None:
@@ -509,9 +471,32 @@ def _is_forgotten(store: SQLiteMemoryStore, item_id: str) -> bool:
     return current is None or bool(current.archived)
 
 
-def test_consolidation_forgets_weak_items(
+def test_consolidation_keeps_faded_items_by_default(
     lifecycle: Any, store: SQLiteMemoryStore, now: datetime
 ) -> None:
+    """Knowledge never stops growing: by default, faded memories are reported, not removed."""
+    weak = _weak_item()
+    strong = _strong_item()
+    store.add(weak)
+    store.add(strong)
+
+    report = _consolidate(lifecycle, NAMESPACE, now)
+
+    assert not _is_forgotten(store, weak.id)
+    active_ids = {m.id for m in store.list(NAMESPACE, include_archived=False)}
+    assert {weak.id, strong.id} <= active_ids
+    assert report.faded == 1
+    assert report.archived == report.deleted == 0
+    faded = [d for d in report.decisions if d.faded]
+    assert [d.id for d in faded] == [weak.id]
+    assert faded[0].action == "keep"
+
+
+@pytest.mark.parametrize("action", ["archive", "delete"])
+def test_consolidation_forgets_faded_items_when_enabled(
+    store: SQLiteMemoryStore, now: datetime, action: str
+) -> None:
+    lifecycle = _build_lifecycle(store, now, action=action)
     weak = _weak_item()
     strong = _strong_item()
     store.add(weak)
@@ -522,6 +507,7 @@ def test_consolidation_forgets_weak_items(
     assert _is_forgotten(store, weak.id)
     active_ids = {m.id for m in store.list(NAMESPACE, include_archived=False)}
     assert weak.id not in active_ids
+    assert strong.id in active_ids
 
 
 def test_consolidation_keeps_strong_items(
@@ -556,9 +542,8 @@ def test_consolidation_is_idempotent_for_strong_items(
     assert kept.archived is False
 
 
-def test_consolidation_respects_namespace_scope(
-    lifecycle: Any, store: SQLiteMemoryStore, now: datetime
-) -> None:
+def test_consolidation_respects_namespace_scope(store: SQLiteMemoryStore, now: datetime) -> None:
+    lifecycle = _build_lifecycle(store, now, action="archive")
     if not _consolidate_accepts_namespace(lifecycle):
         pytest.skip("consolidation is not namespace-scoped")
 
@@ -701,3 +686,32 @@ def test_negative_feedback_makes_item_easier_to_forget(
     c = store.get(criticised.id)
     assert p is not None and c is not None
     assert p.importance > c.importance
+
+
+# --------------------------------------------------------------------------- #
+# Never forget: the service path used by the REST API and CLI
+# --------------------------------------------------------------------------- #
+
+
+def test_service_consolidation_keeps_faded_memories(tmp_path: Any) -> None:
+    from ai_brains.config import Settings
+    from ai_brains.service import create_service
+
+    svc = create_service(Settings(sqlite_path=str(tmp_path / "svc.db"), storage_backend="sqlite"))
+    try:
+        items = svc.ingest("Trivial small talk about the weather.", namespace="ns", agent="ns")
+        assert items
+        far_future = _now() + timedelta(days=5000)
+
+        report = svc.consolidate("ns", agent="ns", now=far_future)
+        assert report.action == "keep"
+        assert report.faded == len(items)
+        assert report.archived == report.deleted == 0
+        remaining = {m.id for m in svc.store.list("ns", False)}
+        assert {i.id for i in items} <= remaining
+
+        explicit = svc.consolidate("ns", agent="ns", now=far_future, action="archive")
+        assert explicit.archived == len(items)
+        assert not svc.store.list("ns", False)
+    finally:
+        svc.close()

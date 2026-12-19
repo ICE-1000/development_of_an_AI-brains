@@ -4,8 +4,11 @@ The LLM stays stateless, so AI brains decides when memories fade and when they
 are reinforced. This module holds that logic:
 
 * :class:`ForgettingPolicy` computes a time-decayed *effective strength* for
-  each memory and, during a consolidation run, archives or deletes items whose
-  strength falls below a configurable threshold (FR5).
+  each memory. A consolidation run reports items whose strength has fallen
+  below a configurable threshold as *faded* (FR5). By default (``action
+  "keep"``) nothing is removed: knowledge never stops growing, and decay only
+  lowers how highly a memory ranks. Archiving or deleting faded items must be
+  switched on explicitly with ``action "archive"`` or ``"delete"``.
 * :class:`FeedbackService` applies positive or negative outcome feedback to
   memories used in a turn and updates their importance incrementally, without
   any model retraining (FR6).
@@ -40,7 +43,10 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-ConsolidationAction = Literal["archive", "delete"]
+ConsolidationAction = Literal["keep", "archive", "delete"]
+
+#: Spellings accepted for the default action, which keeps faded memories.
+_KEEP_ALIASES = frozenset({"keep", "none", "off"})
 
 #: Optional audit callback: ``hook(action, details)``. The service layer wires
 #: this to the append-only audit log (SEC3).
@@ -100,6 +106,7 @@ class ConsolidationDecision:
     effective_strength: float
     action: Literal["keep", "archive", "delete", "purge"]
     reason: str
+    faded: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -109,6 +116,7 @@ class ConsolidationDecision:
             "effective_strength": round(self.effective_strength, 6),
             "action": self.action,
             "reason": self.reason,
+            "faded": self.faded,
         }
 
 
@@ -122,6 +130,7 @@ class ConsolidationReport:
     dry_run: bool = False
     examined: int = 0
     kept: int = 0
+    faded: int = 0
     archived: int = 0
     deleted: int = 0
     purged: int = 0
@@ -139,6 +148,7 @@ class ConsolidationReport:
             "dry_run": self.dry_run,
             "examined": self.examined,
             "kept": self.kept,
+            "faded": self.faded,
             "archived": self.archived,
             "deleted": self.deleted,
             "purged": self.purged,
@@ -170,7 +180,7 @@ class ForgettingPolicy:
 
     half_life_days: float = 30.0
     threshold: float = 0.05
-    action: ConsolidationAction = "archive"
+    action: ConsolidationAction = "keep"
     importance_weight: float = 2.0
     access_weight: float = 0.5
     min_age_days: float = 1.0
@@ -183,8 +193,10 @@ class ForgettingPolicy:
         if not 0.0 <= self.threshold <= 1.0:
             raise ValueError("threshold must be within [0, 1]")
         action = str(self.action).lower()
-        if action not in ("archive", "delete"):
-            raise ValueError("action must be 'archive' or 'delete'")
+        if action in _KEEP_ALIASES:
+            action = "keep"
+        if action not in ("keep", "archive", "delete"):
+            raise ValueError("action must be 'keep', 'archive' or 'delete'")
         self.action = action  # type: ignore[assignment]
         if self.importance_weight < 0 or self.access_weight < 0:
             raise ValueError("decay weights must be non-negative")
@@ -317,13 +329,11 @@ class ForgettingPolicy:
                 f"younger than min age {self.min_age_days:g} days",
             )
         if effective < self.threshold:
+            reason = f"strength {effective:.4f} below threshold {self.threshold:g}"
+            if self.action == "keep":
+                reason = f"faded ({reason}); kept because forgetting is off"
             return ConsolidationDecision(
-                item_id,
-                namespace,
-                stored,
-                effective,
-                self.action,
-                f"strength {effective:.4f} below threshold {self.threshold:g}",
+                item_id, namespace, stored, effective, self.action, reason, faded=True
             )
         return ConsolidationDecision(
             item_id,
@@ -346,7 +356,11 @@ class ForgettingPolicy:
         audit: AuditHook | None = None,
         actor: str | None = None,
     ) -> ConsolidationReport:
-        """Run a consolidation pass, archiving or deleting weak memories."""
+        """Run a consolidation pass over ``namespaces``.
+
+        Faded memories are counted in ``report.faded``. They are archived or
+        deleted only when the policy's action says so; the default keeps them.
+        """
 
         ns_list = [namespaces] if isinstance(namespaces, str) else list(dict.fromkeys(namespaces))
         now_utc = _as_utc(now) or _utcnow()
@@ -359,6 +373,8 @@ class ForgettingPolicy:
                 report.examined += 1
                 decision = self.evaluate(item, now_utc)
                 report.decisions.append(decision)
+                if decision.faded:
+                    report.faded += 1
 
                 if decision.action == "keep":
                     report.kept += 1

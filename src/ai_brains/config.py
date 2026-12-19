@@ -153,7 +153,13 @@ class Settings(BaseSettings):
         default=0.05, ge=0.0, le=1.0, description="Fraction of strength lost per day."
     )
     forget_threshold: float = Field(default=0.1, ge=0.0, le=1.0)
-    forget_action: Literal["archive", "delete"] = Field(default="archive")
+    forget_action: Literal["keep", "archive", "delete"] = Field(
+        default="keep",
+        description=(
+            "What consolidation does with faded memories. 'keep' (default) never "
+            "removes anything; 'archive' and 'delete' must be chosen explicitly."
+        ),
+    )
     access_reinforcement: float = Field(
         default=0.05, ge=0.0, le=1.0, description="Strength gained per retrieval."
     )
@@ -206,7 +212,9 @@ class Settings(BaseSettings):
     @classmethod
     def _lower_choice(cls, value: Any) -> Any:
         if isinstance(value, str):
-            return value.strip().lower()
+            value = value.strip().lower()
+            if value in {"none", "off"}:
+                return "keep"  # forget_action spellings for "never forget"
         return value
 
     @model_validator(mode="after")

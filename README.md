@@ -40,7 +40,7 @@ Send the key in the `X-API-Key` header (or as `Authorization: Bearer <key>`). In
 | POST | `/v1/context` | Token-budgeted context block plus retrieval trace |
 | POST | `/v1/feedback` | Reinforce or weaken memories used in a turn |
 | POST | `/v1/forget` | Delete or archive specific memories |
-| POST | `/v1/consolidate` | Run decay over a namespace |
+| POST | `/v1/consolidate` | Report faded memories in a namespace (removes nothing unless asked) |
 | POST | `/v1/grants` | Share a namespace with another agent |
 | GET | `/v1/namespaces/{namespace}/export` | Export a namespace as JSON |
 | DELETE | `/v1/namespaces/{namespace}` | Hard-delete a namespace |
@@ -71,7 +71,7 @@ python -m ai_brains.cli context "how is the API deployed?"
 | FR2 | functional | Persist memory items and their embeddings outside the LLM context, so memory survives process restarts. Use a local SQLite database by default, or a PostgreSQL database when one is configured. | F1, F2, user |
 | FR3 | functional | Retrieve the top-k memories for a query using a hybrid score that combines vector similarity, recency and importance, with optional kind and tag filters. | F2, F3 |
 | FR4 | functional | Build a per-turn context block that fits a configurable token budget by selecting and ordering retrieved memories, because the context window is volatile and rebuilt on every request. | F3 |
-| FR5 | functional | Apply a configurable forgetting policy. Strength decays over time, and items below a threshold are archived or deleted when a consolidation run executes. | F1 |
+| FR5 | functional | Track memory strength, which decays over time. A consolidation run reports items below a threshold as faded. Knowledge never stops growing: by default nothing is archived or deleted automatically, and archiving or deleting faded items must be enabled explicitly. Deliberate deletion of specific memories or namespaces is always possible and audited. | F1, user |
 | FR6 | functional | Accept outcome feedback (positive or negative) on memories used in a turn and update their importance incrementally, without any model retraining. | F2, F6 |
 | FR7 | functional | Support multiple agents through namespaces. Each agent has a private namespace and can read from explicitly shared namespaces. | F4 |
 | FR8 | functional | Return a retrieval trace for every context build. The trace lists, for each memory, its similarity, recency and importance components and the reason it was included or excluded. | F7 |

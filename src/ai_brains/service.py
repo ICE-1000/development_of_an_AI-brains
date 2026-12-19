@@ -338,7 +338,7 @@ class ServiceConfig:
     recency_half_life_hours: float = 72.0
     decay_half_life_days: float = 30.0
     forget_threshold: float = 0.1
-    forget_action: str = "archive"
+    forget_action: str = "keep"
     feedback_step: float = 0.1
     redaction_enabled: bool = True
     embedding_dim: int = 384
@@ -381,8 +381,10 @@ class ServiceConfig:
             _as_str(_setting(settings, ("forget_action", "forgetting_action")), d.forget_action)
             or d.forget_action
         ).lower()
-        if forget_action not in {"archive", "delete"}:
-            forget_action = "archive"
+        if forget_action in {"none", "off"}:
+            forget_action = "keep"
+        if forget_action not in {"keep", "archive", "delete"}:
+            forget_action = "keep"
 
         return cls(
             backend=backend,
@@ -790,11 +792,12 @@ class ConsolidationReport:
     namespace: str
     examined: int = 0
     kept: int = 0
+    faded: int = 0
     archived: int = 0
     deleted: int = 0
     dry_run: bool = False
     threshold: float = 0.0
-    action: str = "archive"
+    action: str = "keep"
     details: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -1527,14 +1530,22 @@ class MemoryService:
         threshold: float | None = None,
         action: str | None = None,
     ) -> ConsolidationReport:
-        """Apply the decay policy: archive or delete items below the strength threshold."""
+        """Apply the decay policy to a namespace.
+
+        Items whose effective strength is below the threshold are reported as
+        faded. With the default action ``"keep"`` they stay exactly as they are,
+        so knowledge is never lost; ``"archive"`` or ``"delete"`` must be asked
+        for explicitly (in the call or through ``forget_action``).
+        """
         ns = self._namespace(namespace, agent)
         self.security.require(agent, ns, write=True)
         now = _aware(now)
         threshold = self.config.forget_threshold if threshold is None else float(threshold)
         action = (action or self.config.forget_action).lower()
-        if action not in {"archive", "delete"}:
-            raise ServiceError("action must be 'archive' or 'delete'")
+        if action in {"none", "off"}:
+            action = "keep"
+        if action not in {"keep", "archive", "delete"}:
+            raise ServiceError("action must be 'keep', 'archive' or 'delete'")
 
         report = ConsolidationReport(namespace=ns, dry_run=dry_run, threshold=threshold, action=action)
         with self._lock:
@@ -1544,7 +1555,10 @@ class MemoryService:
                 if strength >= threshold:
                     report.kept += 1
                     continue
+                report.faded += 1
                 report.details.append({"id": item.id, "effective_strength": round(strength, 6), "action": action})
+                if action == "keep":
+                    continue
                 if action == "delete":
                     report.deleted += 1
                     if not dry_run:
@@ -1565,7 +1579,10 @@ class MemoryService:
             if not dry_run:
                 self.security.audit(
                     "consolidate", actor=agent, namespace=ns,
-                    details={"examined": report.examined, "archived": report.archived, "deleted": report.deleted},
+                    details={
+                        "examined": report.examined, "faded": report.faded,
+                        "archived": report.archived, "deleted": report.deleted,
+                    },
                 )
         return report
 

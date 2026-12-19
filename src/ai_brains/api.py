@@ -95,7 +95,13 @@ class GrantRequest(BaseModel):
 
 class ConsolidateRequest(BaseModel):
     namespace: str | None = None
-    hard_delete: bool = False
+    hard_delete: bool = Field(
+        False,
+        description=(
+            "Delete faded memories. When false, the configured forget_action applies, "
+            "which by default keeps everything and only reports what has faded."
+        ),
+    )
 
 
 # --------------------------------------------------------------------------- #
