@@ -235,7 +235,7 @@ class ContextBuilder:
         *,
         token_budget: int = 1024,
         top_k: int = 20,
-        token_counter: [REDACTED:assigned_secret], int] | None = None,
+        token_counter: Callable[[str], int] | None = None,
         header: str = "Relevant memories:",
         order: OrderMode = "score",
         min_score: float | None = None,
@@ -259,7 +259,7 @@ class ContextBuilder:
         self.retriever = retriever
         self.token_budget = int(token_budget)
         self.top_k = int(top_k)
-        self.token_counter: [REDACTED:assigned_secret], int] = token_counter or HeuristicTokenCounter()
+        self.token_counter: Callable[[str], int] = token_counter or HeuristicTokenCounter()
         self.header = header or ""
         self.order: OrderMode = order
         self.min_score = min_score
@@ -295,7 +295,7 @@ class ContextBuilder:
             result = self.retriever.retrieve(**_filter_kwargs(self.retriever.retrieve, kwargs))
             candidates = _extract_candidates(result)
         return self.build_from_candidates(
-            candidates, query=query, token_budget=[REDACTED:assigned_secret], **retrieve_kwargs
+            candidates, query=query, token_budget=token_budget, **retrieve_kwargs
         )
 
     def build_from_candidates(
@@ -375,7 +375,7 @@ class ContextBuilder:
             query=query,
             candidates=marked,
             token_budget=budget,
-            tokens_used=[REDACTED:assigned_secret],
+            tokens_used=tokens_used,
             extra=trace_extra,
         )
         return ContextResult(

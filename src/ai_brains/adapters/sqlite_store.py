@@ -179,6 +179,9 @@ class SQLiteMemoryStore:
         )
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
+        # A 64 MiB page cache keeps a namespace's vectors in memory between
+        # queries; the ~2 MiB default forces a re-read of every page (NFR2).
+        self.conn.execute("PRAGMA cache_size = -65536")
         if self.path != ":memory:":
             self.conn.execute("PRAGMA journal_mode = WAL")
             self.conn.execute("PRAGMA synchronous = NORMAL")
@@ -274,7 +277,8 @@ class SQLiteMemoryStore:
             last_accessed_at=_decode_dt(data["last_accessed_at"]),
             access_count=int(data["access_count"]),
             source_ref=data.get("source_ref"),
-            embedding=[float(x) for x in vec] if vec is not None else None,
+            # MemoryItem converts the array to a list in one vectorised step.
+            embedding=vec,
             embedder_id=str(data.get("embedder_id") or ""),
             archived=bool(data["archived"]),
         )
@@ -339,23 +343,31 @@ class SQLiteMemoryStore:
         if embedder_id is not None:
             sql += " AND embedder_id = ?"
             args.append(embedder_id)
-        sql += " ORDER BY id"
         with self._lock:
-            rows = self.conn.execute(sql, args).fetchall()
+            cur = self.conn.cursor()
+            cur.row_factory = None  # plain tuples: (id, embedding, embedding_dim)
+            rows = cur.execute(sql, args).fetchall()
+        # Sort in Python: an SQL ORDER BY would sort the embedding blobs too.
+        rows.sort(key=lambda r: r[0])
 
-        decoded: builtins.list[tuple[str, np.ndarray]] = []
-        for row in rows:
-            vec = _decode_embedding(row["embedding"], row["embedding_dim"])
-            if vec is not None:
-                decoded.append((str(row["id"]), vec))
-        if not decoded:
+        # Keep rows whose blob length matches their recorded dimension
+        # (anything else is corrupt or truncated and is treated as missing).
+        valid = [
+            (str(rid), blob, int(dim))
+            for rid, blob, dim in rows
+            if blob is not None and dim and len(blob) == int(dim) * 4
+        ]
+        if not valid:
             return [], np.zeros((0, 0), dtype=np.float32)
 
-        dims = Counter(vec.size for _, vec in decoded)
-        target_dim = dims.most_common(1)[0][0]
-        ids = [i for i, vec in decoded if vec.size == target_dim]
-        matrix = np.vstack([vec for _, vec in decoded if vec.size == target_dim]).astype(
-            np.float32, copy=False
+        target_dim = Counter(dim for _, _, dim in valid).most_common(1)[0][0]
+        chosen = [(rid, blob) for rid, blob, dim in valid if dim == target_dim]
+        ids = [rid for rid, _ in chosen]
+        # Decode every vector in one pass instead of one array per row.
+        matrix = (
+            np.frombuffer(b"".join(bytes(blob) for _, blob in chosen), dtype=np.float32)
+            .reshape(len(chosen), target_dim)
+            .copy()
         )
         return ids, matrix
 

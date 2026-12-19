@@ -151,7 +151,7 @@ def _invoke(service: Any, names: tuple[str, ...], **kwargs: Any) -> Any:
         method = getattr(service, name, None)
         if callable(method):
             return _call_flexible(method, **kwargs)
-    raise RuntimeError(
+    raise NotImplementedError(
         f"MemoryService does not support this operation (looked for: {', '.join(names)})"
     )
 

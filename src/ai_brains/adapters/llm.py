@@ -84,7 +84,7 @@ class OpenAICompatibleLLM(LLMAdapter):
         self.model = model
         self.system_prompt = system_prompt
         self.temperature = temperature
-        self.max_tokens = [REDACTED:assigned_secret]
+        self.max_tokens = max_tokens
         self.timeout = timeout
         self._api_key = api_key
 

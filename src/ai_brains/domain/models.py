@@ -81,6 +81,9 @@ def _normalise_tags(tags: Iterable[str] | None) -> list[str]:
 def _normalise_embedding(embedding: Any) -> list[float] | None:
     if embedding is None:
         return None
+    if hasattr(embedding, "astype") and hasattr(embedding, "ravel"):
+        # numpy arrays: convert to Python floats in one vectorised call.
+        return embedding.astype("float64").ravel().tolist()
     if hasattr(embedding, "tolist"):
         embedding = embedding.tolist()
     return [float(x) for x in embedding]

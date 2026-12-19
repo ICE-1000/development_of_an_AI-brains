@@ -6,3 +6,5 @@ __pycache__/
 .env
 dist/
 build/
+# kept out of git by NEST (secrets and local data)
+*.db

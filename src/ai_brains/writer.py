@@ -318,4 +318,175 @@ def _parse_llm_output(raw: str) -> list[dict[str, Any]] | None:
     if not raw:
         return None
     text = raw.strip()
-    if text.startswith("
+    if text.startswith("```"):
+        # Strip a Markdown code fence such as ```json ... ```.
+        text = text.strip("`").strip()
+        if text[:4].lower() == "json":
+            text = text[4:].strip()
+    match = _JSON_ARRAY.search(text)
+    if match is None:
+        return None
+    try:
+        data = json.loads(match.group(0))
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(data, list):
+        return None
+    return [entry for entry in data if isinstance(entry, dict)]
+
+
+# --------------------------------------------------------------------------- #
+# MemoryWriter
+# --------------------------------------------------------------------------- #
+
+
+class MemoryWriter:
+    """Turn interactions into embedded, redacted :class:`MemoryItem` objects.
+
+    Extraction is heuristic and deterministic by default. Pass ``use_llm=True``
+    together with an ``llm`` adapter to extract with the LLM instead; output
+    that cannot be parsed falls back to the heuristic. When a ``store`` is
+    given, every produced item is also added to it.
+    """
+
+    def __init__(
+        self,
+        embedder: Embedder,
+        llm: LLMAdapter | None = None,
+        *,
+        store: MemoryStore | None = None,
+        redact: bool = True,
+        redactor: Callable[[str], str] | None = None,
+        use_llm: bool = False,
+        default_namespace: str = "default",
+    ) -> None:
+        self.embedder = embedder
+        self.llm = llm
+        self.store = store
+        self.redact = bool(redact)
+        self._redactor = redactor
+        self.use_llm = bool(use_llm)
+        self.default_namespace = default_namespace
+
+    @property
+    def embedder_id(self) -> str:
+        return str(getattr(self.embedder, "id", type(self.embedder).__name__))
+
+    def _redact(self, text: str) -> str:
+        if not self.redact:
+            return text
+        return (self._redactor or redact_text)(text)
+
+    # -- extraction ------------------------------------------------------- #
+
+    def _heuristic_drafts(self, text: str, role: str) -> list[_Draft]:
+        drafts: list[_Draft] = []
+        for sentence in split_sentences(text):
+            if _LOW_VALUE.match(sentence):
+                continue
+            kind = classify_kind(sentence)
+            drafts.append(_Draft(sentence, kind, estimate_importance(sentence, kind, role), []))
+        return drafts
+
+    def _llm_drafts(self, text: str, role: str) -> list[_Draft] | None:
+        if self.llm is None:
+            return None
+        try:
+            raw = self.llm.complete(_EXTRACTION_PROMPT.format(role=role, content=text))
+        except Exception:  # noqa: BLE001 - any adapter failure falls back
+            return None
+        entries = _parse_llm_output(raw)
+        if entries is None:
+            return None
+        drafts: list[_Draft] = []
+        for entry in entries:
+            content = str(entry.get("content") or "").strip()
+            if not content:
+                continue
+            # The LLM saw redacted text, but redact its output again in case it
+            # produced PII-shaped strings of its own.
+            content = self._redact(content)
+            kind = parse_kind(entry.get("kind")) or classify_kind(content)
+            importance = _clamp01(entry.get("importance"), estimate_importance(content, kind, role))
+            drafts.append(_Draft(content, kind, importance, _normalise_tags(entry.get("tags"))))
+        return drafts
+
+    # -- public API ------------------------------------------------------- #
+
+    def ingest(
+        self,
+        content: str | Interaction,
+        namespace: str | None = None,
+        *,
+        role: str = "user",
+        metadata: Mapping[str, Any] | None = None,
+        kind: MemoryKind | str | None = None,
+        tags: Iterable[Any] | None = None,
+        importance: float | None = None,
+        source_ref: str | None = None,
+        timestamp: datetime | None = None,
+    ) -> list[MemoryItem]:
+        """Extract, embed and (optionally) store memories from one message."""
+        if isinstance(content, Interaction):
+            return self.ingest_interaction(content)
+        return self.ingest_interaction(
+            Interaction(
+                content=content,
+                namespace=namespace or self.default_namespace,
+                role=role,
+                metadata=dict(metadata or {}),
+                kind=kind,
+                tags=list(tags or []),
+                importance=importance,
+                source_ref=source_ref,
+                timestamp=timestamp,
+            )
+        )
+
+    def ingest_interaction(self, interaction: Interaction) -> list[MemoryItem]:
+        text = self._redact(str(interaction.content or "")).strip()
+        if not text:
+            return []
+
+        drafts: list[_Draft] | None = None
+        if self.use_llm:
+            drafts = self._llm_drafts(text, interaction.role)
+        if drafts is None:
+            drafts = self._heuristic_drafts(text, interaction.role)
+        if not drafts:
+            return []
+
+        forced_kind = parse_kind(interaction.kind)
+        if interaction.kind is not None and forced_kind is None:
+            raise ValueError(f"Unknown memory kind: {interaction.kind!r}")
+        extra_tags = _normalise_tags(interaction.tags)
+        source_ref = interaction.source_ref or (interaction.metadata or {}).get("source_ref")
+        created = interaction.timestamp or datetime.now(timezone.utc)
+
+        vectors = self.embedder.embed([d.content for d in drafts])
+        items: list[MemoryItem] = []
+        for draft, vector in zip(drafts, vectors):
+            item = MemoryItem(
+                namespace=interaction.namespace,
+                content=draft.content,
+                id=uuid.uuid4().hex,
+                kind=forced_kind or draft.kind,
+                tags=_normalise_tags([*draft.tags, *extra_tags]),
+                importance=(
+                    _clamp01(interaction.importance, draft.importance)
+                    if interaction.importance is not None
+                    else draft.importance
+                ),
+                created_at=created,
+                source_ref=str(source_ref) if source_ref else None,
+                embedding=[float(x) for x in vector],
+                embedder_id=self.embedder_id,
+            )
+            items.append(item)
+
+        if self.store is not None:
+            for item in items:
+                self.store.add(item)
+        return items
+
+    write = ingest

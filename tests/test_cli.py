@@ -125,14 +125,16 @@ class RecordingService:
         if any(k in lname for k in ("query", "retrieve", "search", "list")):
             return [
                 FlexResult(
-                    item=_memory(),
-                    similarity=0.9,
-                    recency=0.8,
-                    importance=0.7,
-                    score=0.82,
-                    included=True,
-                    reason="top-k",
-                    **_memory(),
+                    {
+                        **_memory(),
+                        "item": _memory(),
+                        "similarity": 0.9,
+                        "recency": 0.8,
+                        "importance": 0.7,
+                        "score": 0.82,
+                        "included": True,
+                        "reason": "top-k",
+                    }
                 )
             ]
         if "ingest" in lname or "add" in lname or "write" in lname:

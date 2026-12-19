@@ -1,0 +1,5 @@
+Metadata-Version: 2.4
+Name: ai-brains
+Version: 0.1.0
+Summary: AI brains is a self-hostable, model-agnostic long-term memory layer for LLM agents. The LLM stays stateless, and AI brains decides what gets written, 
+Requires-Python: >=3.11

@@ -396,7 +396,7 @@ def test_routes_cover_all_required_operations(app: FastAPI) -> None:
 
 
 def test_ingest_then_query_returns_memory(harness: Harness) -> None:
-    token = "[REDACTED:assigned_secret]" + uuid.uuid4().hex[:6]
+    token = "zqmarker" + uuid.uuid4().hex[:6]
     _, ids = _ingest(harness, f"The user prefers {token} tea in the morning.")
     assert ids, "ingest response should include memory ids"
     method, path = _route(harness.app, "query")  # type: ignore[misc]
@@ -406,7 +406,7 @@ def test_ingest_then_query_returns_memory(harness: Harness) -> None:
 
 
 def test_context_returns_block_and_trace(harness: Harness) -> None:
-    token = "[REDACTED:assigned_secret]" + uuid.uuid4().hex[:6]
+    token = "zqmarker" + uuid.uuid4().hex[:6]
     _ingest(harness, f"Project codename is {token}.")
     method, path = _route(harness.app, "context")  # type: ignore[misc]
     body = _query_payload(f"what is the {token} codename")
@@ -438,7 +438,7 @@ def test_feedback_is_accepted(harness: Harness) -> None:
 
 
 def test_export_contains_ingested_memory(harness: Harness) -> None:
-    token = "[REDACTED:assigned_secret]" + uuid.uuid4().hex[:6]
+    token = "zqmarker" + uuid.uuid4().hex[:6]
     _ingest(harness, f"Remember the {token} incident.")
     method, path = _route(harness.app, "export", prefer=("GET", "POST"))  # type: ignore[misc]
     resp = _request(harness.client, method, path, harness.alpha, {"namespace": harness.alpha_ns}, harness.alpha_ns)
@@ -447,7 +447,7 @@ def test_export_contains_ingested_memory(harness: Harness) -> None:
 
 
 def test_forget_removes_memory(harness: Harness) -> None:
-    token = "[REDACTED:assigned_secret]" + uuid.uuid4().hex[:6]
+    token = "zqmarker" + uuid.uuid4().hex[:6]
     _, ids = _ingest(harness, f"Temporary note about {token}.")
     assert ids
     method, path = _forget_route(harness.app)  # type: ignore[misc]
@@ -485,7 +485,7 @@ def test_invalid_api_key_is_rejected(app: FastAPI, client: TestClient) -> None:
 def test_agent_cannot_read_foreign_namespace(harness: Harness) -> None:
     if harness.beta is None:
         pytest.skip("second agent key not available")
-    token = "[REDACTED:assigned_secret]" + uuid.uuid4().hex[:6]
+    token = "zqmarker" + uuid.uuid4().hex[:6]
     _ingest(harness, f"Alpha private secret phrase {token}.")
 
     export = _route(harness.app, "export", prefer=("GET", "POST"))

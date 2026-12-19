@@ -128,9 +128,19 @@ def _setting(settings: Any, names: Sequence[str], default: Any = None) -> Any:
                 value = getattr(settings, name)
             except Exception:  # noqa: BLE001 - settings objects may raise anything
                 value = None
+            if callable(value):
+                # Settings may expose derived values as methods (for example
+                # ``Settings.api_key_map()``); read them by calling them.
+                try:
+                    value = value()
+                except TypeError:
+                    value = None
             value = _unwrap_secret(value)
-            if value is not None and value != "":
-                return value
+            if value is None or value == "":
+                continue
+            if isinstance(value, (dict, list, tuple)) and not value:
+                continue
+            return value
     for name in names:
         env = os.environ.get(_ENV_PREFIX + name.upper())
         if env is not None and env != "":
@@ -953,7 +963,7 @@ class MemoryService:
         """Resolve an API key to its agent, or raise :class:`AuthenticationError`."""
         return self.security.resolve_agent(api_key)
 
-    resolve_api_key = [REDACTED:assigned_secret]
+    resolve_api_key = authenticate
 
     def create_api_key(self, agent: str) -> str:
         return self.security.create_api_key(agent, actor=None)
@@ -1372,14 +1382,14 @@ class MemoryService:
             namespaces=namespaces,
             candidates=[c.to_scored() for c in ranked],
             token_budget=budget,
-            tokens_used=[REDACTED:assigned_secret],
+            tokens_used=tokens_used,
         )
         return ContextResult(
             text=block,
             trace=trace,
             turn_id=turn_id,
             memory_ids=[c.item.id for c in selected],
-            tokens_used=[REDACTED:assigned_secret],
+            tokens_used=tokens_used,
             token_budget=budget,
         )
 
@@ -1734,7 +1744,7 @@ def _make_llm(config: ServiceConfig) -> Any:
             if cls is None:
                 continue
             try:
-                return cls(base_url=config.llm_base_url, model=config.llm_model, api_key=[REDACTED:assigned_secret]
+                return cls(base_url=config.llm_base_url, model=config.llm_model, api_key=config.llm_api_key)
             except TypeError:
                 try:
                     return cls(config.llm_base_url, config.llm_model, config.llm_api_key)

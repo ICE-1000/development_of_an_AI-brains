@@ -41,6 +41,8 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 
+from ai_brains.service import AuthenticationError, ServiceError
+
 __all__ = ["create_app", "app", "get_service", "require_agent"]
 
 API_PREFIX = "/v1"
@@ -216,7 +218,7 @@ def _extract_key(x_api_key: str | None, authorization: str | None) -> str | None
 
 def require_agent(
     svc: ServiceDep,
-    x_api_key: [REDACTED:assigned_secret] | None, Header(alias="X-API-Key")] = None,
+    x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
     authorization: Annotated[str | None, Header()] = None,
 ) -> str:
     """Resolve the authenticated agent id from the request's API key."""
@@ -228,7 +230,10 @@ def require_agent(
     )
     if not key:
         raise unauthorized
-    agent_id = svc.authenticate(api_key=key)
+    try:
+        agent_id = svc.authenticate(api_key=key)
+    except AuthenticationError:
+        raise unauthorized from None
     if not agent_id:
         raise unauthorized
     return str(agent_id)
@@ -254,13 +259,27 @@ def _service_errors() -> Iterator[None]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_error_detail(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_error_detail(exc)) from exc
-    except (ValueError, TypeError) as exc:
+    except AuthenticationError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=_error_detail(exc)) from exc
+    except (ValueError, TypeError, ServiceError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_error_detail(exc)) from exc
 
 
 # --------------------------------------------------------------------------- #
 # Routes
 # --------------------------------------------------------------------------- #
+
+
+def _scope(svc: Any, agent_id: str, namespaces: list[str] | None) -> tuple[str | None, list[str]]:
+    """Map a request's ``namespaces`` list onto the service's primary + shared namespaces.
+
+    With no namespaces given, search every namespace the agent can read: its own
+    plus any it has been granted.
+    """
+    names = [n.strip() for n in (namespaces or []) if n and n.strip()]
+    if names:
+        return names[0], names[1:]
+    return None, list(svc.readable_namespaces(agent_id))
 
 
 def _build_router() -> APIRouter:
@@ -270,10 +289,10 @@ def _build_router() -> APIRouter:
     def ingest(body: IngestRequest, svc: ServiceDep, agent_id: AgentDep) -> dict[str, Any]:
         with _service_errors():
             items = svc.ingest(
-                agent_id=agent_id,
-                namespace=body.namespace or agent_id,
-                content=body.content,
-                role=body.role,
+                body.content,
+                body.role,
+                body.namespace or agent_id,
+                agent=agent_id,
                 kind=body.kind,
                 tags=list(body.tags),
                 importance=body.importance,
@@ -286,10 +305,12 @@ def _build_router() -> APIRouter:
     @router.post("/query")
     def query(body: QueryRequest, svc: ServiceDep, agent_id: AgentDep) -> dict[str, Any]:
         with _service_errors():
+            namespace, shared = _scope(svc, agent_id, body.namespaces)
             results = svc.query(
-                agent_id=agent_id,
-                query=body.query,
-                namespaces=body.namespaces,
+                body.query,
+                namespace,
+                agent=agent_id,
+                shared=shared,
                 k=body.k,
                 kinds=body.kinds,
                 tags=body.tags,
@@ -300,24 +321,33 @@ def _build_router() -> APIRouter:
     @router.post("/context")
     def context(body: ContextRequest, svc: ServiceDep, agent_id: AgentDep) -> dict[str, Any]:
         with _service_errors():
-            text, trace = svc.build_context(
-                agent_id=agent_id,
-                query=body.query,
-                namespaces=body.namespaces,
+            namespace, shared = _scope(svc, agent_id, body.namespaces)
+            result = svc.build_context(
+                body.query,
+                namespace,
+                agent=agent_id,
+                shared=shared,
+                budget=body.token_budget,
                 k=body.k,
-                token_budget=[REDACTED:assigned_secret],
                 kinds=body.kinds,
                 tags=body.tags,
             )
-        return {"context": text, "trace": serialize_trace(trace) if trace is not None else None}
+        return {
+            "context": result.text,
+            "turn_id": result.turn_id,
+            "memory_ids": list(result.memory_ids),
+            "tokens_used": int(result.tokens_used),
+            "token_budget": int(result.token_budget),
+            "trace": serialize_trace(result.trace) if result.trace is not None else None,
+        }
 
     @router.post("/feedback")
     def feedback(body: FeedbackRequest, svc: ServiceDep, agent_id: AgentDep) -> dict[str, Any]:
         with _service_errors():
             items = svc.feedback(
-                agent_id=agent_id,
-                memory_ids=list(body.memory_ids),
-                positive=body.positive,
+                list(body.memory_ids),
+                body.positive,
+                agent=agent_id,
                 weight=body.weight,
             )
         items = list(items or [])
@@ -326,14 +356,24 @@ def _build_router() -> APIRouter:
     @router.post("/forget")
     def forget(body: ForgetRequest, svc: ServiceDep, agent_id: AgentDep) -> dict[str, Any]:
         with _service_errors():
-            removed = svc.forget(agent_id=agent_id, memory_ids=list(body.memory_ids), hard=body.hard)
-        return {"removed": int(removed or 0), "hard": body.hard}
+            result = svc.forget(list(body.memory_ids), agent=agent_id, hard=body.hard)
+        forgotten = list(result.get("forgotten", []))
+        return {
+            "removed": len(forgotten),
+            "forgotten": forgotten,
+            "missing": list(result.get("missing", [])),
+            "hard": body.hard,
+        }
 
     @router.delete("/namespaces/{namespace}")
     def delete_namespace(namespace: str, svc: ServiceDep, agent_id: AgentDep) -> dict[str, Any]:
         with _service_errors():
-            removed = svc.delete_namespace(agent_id=agent_id, namespace=namespace)
-        return {"namespace": namespace, "removed": int(removed or 0)}
+            result = svc.delete_namespace(namespace, agent=agent_id)
+        return {
+            "namespace": namespace,
+            "removed": int(result.get("deleted", 0)),
+            "grants_removed": int(result.get("grants_removed", 0)),
+        }
 
     @router.get("/namespaces/{namespace}/export")
     def export(
@@ -343,39 +383,23 @@ def _build_router() -> APIRouter:
         include_archived: Annotated[bool, Query()] = False,
     ) -> Any:
         with _service_errors():
-            result = svc.export(
-                agent_id=agent_id, namespace=namespace, include_archived=include_archived
+            result = svc.export_namespace(
+                namespace, agent=agent_id, include_archived=include_archived
             )
-        if isinstance(result, dict):
-            return _plain(result)
-        items = list(result or [])
-        return {
-            "namespace": namespace,
-            "items": [serialize_item(i) for i in items],
-            "count": len(items),
-        }
+        return _plain(result)
 
     @router.post("/grants")
     def grant(body: GrantRequest, svc: ServiceDep, agent_id: AgentDep) -> dict[str, Any]:
         with _service_errors():
-            svc.grant(
-                agent_id=agent_id,
-                namespace=body.namespace,
-                grantee=body.grantee,
-                permission=body.permission,
-            )
-        return {
-            "namespace": body.namespace,
-            "grantee": body.grantee,
-            "permission": body.permission,
-            "granted": True,
-        }
+            result = svc.grant(body.namespace, body.grantee, body.permission, agent=agent_id)
+        return {**_plain(result), "granted": True}
 
     @router.post("/consolidate")
     def consolidate(body: ConsolidateRequest, svc: ServiceDep, agent_id: AgentDep) -> Any:
         with _service_errors():
+            # hard_delete forces deletion; otherwise the configured forget_action applies.
             result = svc.consolidate(
-                agent_id=agent_id, namespace=body.namespace, hard_delete=body.hard_delete
+                body.namespace, agent=agent_id, action="delete" if body.hard_delete else None
             )
         return {"result": _serialize_result(result)}
 
@@ -406,7 +430,10 @@ def create_app(
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    application.include_router(_build_router())
+    # Register each route on the app itself. Recent FastAPI versions keep an
+    # included router as one opaque entry in ``app.routes``, which hides the
+    # individual routes from tooling that inspects them.
+    application.router.routes.extend(_build_router().routes)
     return application
 
 

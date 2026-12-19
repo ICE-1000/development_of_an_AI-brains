@@ -150,7 +150,7 @@ class HashingEmbedder(Embedder):
         normalised = unicodedata.normalize("NFKC", text).casefold()
         return _TOKEN_RE.findall(normalised)
 
-    def _char_ngrams(self, tokens: [REDACTED:assigned_secret] -> Iterable[str]:
+    def _char_ngrams(self, tokens: Sequence[str]) -> Iterable[str]:
         lo, hi = self._ngram_min, self._ngram_max
         for token in tokens:
             padded = f"<{token}>"
