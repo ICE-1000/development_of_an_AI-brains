@@ -4,12 +4,13 @@ NFR2: retrieval over 10,000 memories in one namespace completes in under
 200 ms on a typical laptop.
 
 The benchmark seeds a store with 10,000 memory items that carry
-deterministic, unit-normalised embeddings. It then times the retrieval
-hot path:
+deterministic, unit-normalised embeddings. It then times:
 
-* loading the candidate vectors for the namespace,
-* computing the hybrid score (vector similarity, recency, importance),
-* selecting the top-k items.
+* loading the namespace's vectors from the store,
+* the brain's own retrieval (``MemoryService.query``): hybrid scoring of
+  every memory by similarity, recency and importance, with and without kind
+  and tag filters, returning the top-k,
+* building a context block, which also records the access on each memory.
 
 The SQLite backend always runs. The PostgreSQL backend runs only when the
 ``AI_BRAINS_TEST_POSTGRES_URL`` environment variable is set.
@@ -21,7 +22,6 @@ applies the NFR2 budget unchanged.
 
 from __future__ import annotations
 
-import math
 import os
 import statistics
 import time
@@ -41,8 +41,6 @@ TOP_K = 10
 RUNS = 7
 BUDGET_SECONDS = 0.200 * float(os.environ.get("AI_BRAINS_PERF_FACTOR", "1.0"))
 EMBEDDER_ID = f"perf-test-random:{DIM}"
-RECENCY_HALF_LIFE_HOURS = 72.0
-W_SIMILARITY, W_RECENCY, W_IMPORTANCE = 0.6, 0.2, 0.2
 
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 
@@ -187,13 +185,6 @@ def seeded(
 # --------------------------------------------------------------------------- #
 
 
-def _recency(ts: datetime, now: datetime) -> float:
-    if ts.tzinfo is None:
-        ts = ts.replace(tzinfo=timezone.utc)
-    age_h = max((now - ts).total_seconds(), 0.0) / 3600.0
-    return math.exp(-math.log(2) * age_h / RECENCY_HALF_LIFE_HOURS)
-
-
 def _vector_topk(store: Any, namespace: str, query: np.ndarray, k: int) -> list[str]:
     ids, mat = store.vectors([namespace])
     mat = np.asarray(mat, dtype=np.float32)
@@ -206,28 +197,23 @@ def _vector_topk(store: Any, namespace: str, query: np.ndarray, k: int) -> list[
     return [ids[i] for i in top]
 
 
-def _hybrid_topk(store: Any, namespace: str, query: np.ndarray, k: int) -> list[str]:
-    now = datetime.now(timezone.utc)
-    items = store.list(namespace, include_archived=False)
-    ids = [it.id for it in items]
-    mat = np.asarray([it.embedding for it in items], dtype=np.float32)
-    norms = np.linalg.norm(mat, axis=1)
-    norms[norms == 0] = 1.0
-    sims = (mat @ query) / norms
-    sims01 = (sims + 1.0) / 2.0
-    recency = np.fromiter(
-        (_recency(it.last_accessed_at, now) for it in items),
-        dtype=np.float32,
-        count=len(items),
-    )
-    importance = np.fromiter(
-        (float(it.importance) for it in items), dtype=np.float32, count=len(items)
-    )
-    score = W_SIMILARITY * sims01 + W_RECENCY * recency + W_IMPORTANCE * importance
-    k = min(k, len(ids))
-    top = np.argpartition(-score, k - 1)[:k]
-    top = top[np.argsort(-score[top])]
-    return [ids[i] for i in top]
+class _FixedEmbedder:
+    """Embeds every text as one fixed vector, so a query aims at a known item."""
+
+    id = EMBEDDER_ID
+    dim = DIM
+
+    def __init__(self, vector: np.ndarray) -> None:
+        self._vector = np.asarray(vector, dtype=np.float32)
+
+    def embed(self, texts: list[str]) -> np.ndarray:
+        return np.tile(self._vector, (len(texts), 1))
+
+
+def _service(store: Any, query_vector: np.ndarray) -> Any:
+    from ai_brains.service import MemoryService
+
+    return MemoryService(store, _FixedEmbedder(query_vector))
 
 
 def _time(fn: Callable[[], Any], runs: int = RUNS) -> tuple[float, Any]:
@@ -269,18 +255,47 @@ def test_vector_retrieval_under_budget(seeded: tuple[Any, Dataset]) -> None:
     )
 
 
-def test_hybrid_retrieval_under_budget(seeded: tuple[Any, Dataset]) -> None:
+# Item ``i`` has kind ``i % 3`` (0 episodic, 1 semantic, 2 procedural) and the
+# tags ``topic-{i % 97}`` and ``perf``. Item 4321 is semantic, in topic 53.
+TARGET = 4321
+
+
+@pytest.mark.parametrize(
+    ("filters", "target_included"),
+    [
+        ({}, True),
+        ({"kinds": ["semantic"]}, True),
+        ({"tags": ["perf"]}, True),
+        ({"kinds": ["procedural"], "tags": ["topic-5"]}, False),
+    ],
+    ids=["unfiltered", "kind", "tag", "kind+tag"],
+)
+def test_hybrid_retrieval_under_budget(
+    seeded: tuple[Any, Dataset], filters: dict[str, Any], target_included: bool
+) -> None:
     store, ds = seeded
-    rng = np.random.default_rng(99)
-    query = rng.standard_normal(DIM).astype(np.float32)
-    query /= np.linalg.norm(query)
+    svc = _service(store, ds.embeddings[TARGET])
 
-    median, top = _time(lambda: _hybrid_topk(store, ds.namespace, query, TOP_K))
+    median, results = _time(lambda: svc.query("probe", ds.namespace, k=TOP_K, **filters))
 
-    assert len(top) == TOP_K
-    assert len(set(top)) == TOP_K
+    assert len(results) == TOP_K
+    if target_included:
+        assert results[0].item.id == ds.ids[TARGET], "exact-match memory must rank first"
     assert median < BUDGET_SECONDS, (
-        f"hybrid retrieval over {N_ITEMS} items took {median * 1000:.1f} ms "
+        f"hybrid retrieval {filters or '(no filters)'} over {N_ITEMS} items took "
+        f"{median * 1000:.1f} ms (budget {BUDGET_SECONDS * 1000:.0f} ms)"
+    )
+
+
+def test_context_build_under_budget(seeded: tuple[Any, Dataset]) -> None:
+    store, ds = seeded
+    svc = _service(store, ds.embeddings[TARGET])
+
+    median, result = _time(lambda: svc.build_context("probe", ds.namespace, touch=True))
+
+    assert ds.ids[TARGET] in result.memory_ids
+    assert median < BUDGET_SECONDS, (
+        f"context build over {N_ITEMS} items took {median * 1000:.1f} ms "
         f"(budget {BUDGET_SECONDS * 1000:.0f} ms)"
     )
 

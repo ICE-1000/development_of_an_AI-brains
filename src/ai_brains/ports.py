@@ -20,6 +20,8 @@ Three ports are defined:
 from __future__ import annotations
 
 import builtins
+from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import numpy as np
@@ -29,10 +31,31 @@ if TYPE_CHECKING:
 
 __all__ = [
     "MemoryStore",
+    "VectorBatch",
     "Embedder",
     "LLMAdapter",
     "embedder_signature",
 ]
+
+
+@dataclass(frozen=True)
+class VectorBatch:
+    """Everything needed to score a set of memories without loading them.
+
+    Row ``i`` of every field describes the same memory. ``importance`` holds
+    the stored importance and ``last_accessed`` the last access time as Unix
+    seconds (UTC), so the service can compute the full hybrid score with array
+    maths and load only the winning items (NFR2).
+    """
+
+    ids: builtins.list[str]
+    matrix: np.ndarray
+    importance: np.ndarray
+    last_accessed: np.ndarray
+
+    @classmethod
+    def empty(cls) -> "VectorBatch":
+        return cls([], np.zeros((0, 0), dtype=np.float32), np.zeros(0), np.zeros(0))
 
 
 @runtime_checkable
@@ -76,12 +99,22 @@ class MemoryStore(Protocol):
         namespaces: builtins.list[str],
         *,
         embedder_id: str | None = None,
+        kinds: Iterable[str] | None = None,
+        tags: Iterable[str] | None = None,
     ) -> tuple[builtins.list[str], np.ndarray]:
         """Return ids and a stacked embedding matrix for active items.
 
         Only non-archived items that have an embedding are returned. When
         ``embedder_id`` is given, only vectors produced by that embedder are
         included, so vectors from different embedders are never mixed (NFR3).
+        ``kinds`` keeps only items of the given kinds, and ``tags`` only items
+        carrying every given tag (case-insensitive). Stores should apply these
+        filters in the database, so filtered retrieval stays fast (NFR2).
+
+        Stores may also offer ``get_many(ids)`` to fetch several items at once,
+        and ``vector_batch(...)`` (same arguments, returning a
+        :class:`VectorBatch`) to score memories exactly without loading them.
+        The service uses them when present and falls back otherwise.
 
         The matrix has shape ``(len(ids), dim)`` with dtype ``float32``. When
         no vectors match, an empty list and an array of shape ``(0, 0)`` are

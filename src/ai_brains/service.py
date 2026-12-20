@@ -37,7 +37,7 @@ import numpy as np
 from .domain import MemoryItem, MemoryKind, RetrievalTrace, ScoredMemory
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
-    from .ports import Embedder, LLMAdapter, MemoryStore
+    from .ports import Embedder, LLMAdapter, MemoryStore, VectorBatch
 
 __all__ = [
     "AccessDeniedError",
@@ -1182,6 +1182,30 @@ class MemoryService:
         norms[norms == 0] = 1.0
         return (matrix @ query) / (norms * qn)
 
+    def _hybrid_scores(self, sims: np.ndarray, batch: VectorBatch, now: datetime) -> np.ndarray:
+        """Vectorised form of :meth:`_score` over a whole :class:`VectorBatch`."""
+        cfg = self.config
+        age_hours = np.maximum(0.0, now.timestamp() - batch.last_accessed) / 3600.0
+        recency = np.power(0.5, age_hours / cfg.recency_half_life_hours)
+        importance = np.clip(batch.importance, 0.0, 1.0)
+        return (
+            cfg.weight_similarity * np.maximum(0.0, sims.astype(np.float64))
+            + cfg.weight_recency * recency
+            + cfg.weight_importance * importance
+        )
+
+    def _fetch_items(self, ids: list[str]) -> dict[str, MemoryItem]:
+        """Load items by id, in one query when the store supports ``get_many``."""
+        get_many = getattr(self.store, "get_many", None)
+        if callable(get_many):
+            return {item.id: item for item in get_many(ids)}
+        found: dict[str, MemoryItem] = {}
+        for memory_id in ids:
+            item = self.store.get(memory_id)
+            if item is not None:
+                found[memory_id] = item
+        return found
+
     def _rank(
         self,
         text: str,
@@ -1197,14 +1221,32 @@ class MemoryService:
         candidates: list[_Candidate] = []
         skipped: list[_Candidate] = []
 
-        use_vector_index = not (kind_set or tag_set)
+        # Fast path: score the namespace's vectors, letting the store apply the
+        # kind and tag filters in the database. Full items are loaded only for
+        # the best candidates. Stores that cannot filter fall back to a scan.
+        use_vector_index = True
         ids: list[str] = []
         matrix: np.ndarray | None = None
-        if use_vector_index:
-            try:
-                ids, matrix = self.store.vectors(namespaces, embedder_id=self.embedder_id)  # type: ignore[call-arg]
-            except TypeError:
+        batch: VectorBatch | None = None
+        filters: dict[str, Any] = {}
+        if kind_set:
+            filters["kinds"] = sorted(kind.value for kind in kind_set)
+        if tag_set:
+            filters["tags"] = sorted(tag_set)
+        vector_batch = getattr(self.store, "vector_batch", None)
+        try:
+            if callable(vector_batch):
+                batch = vector_batch(namespaces, embedder_id=self.embedder_id, **filters)
+                ids, matrix = batch.ids, batch.matrix
+            else:
+                ids, matrix = self.store.vectors(namespaces, embedder_id=self.embedder_id, **filters)  # type: ignore[call-arg]
+        except TypeError:
+            batch = None
+            if filters:
+                use_vector_index = False
+            else:
                 ids, matrix = self.store.vectors(namespaces)
+        if use_vector_index:
             matrix = np.asarray(matrix, dtype=np.float32) if matrix is not None else None
             if matrix is not None and matrix.size and (
                 matrix.ndim != 2 or matrix.shape[1] != query_vec.shape[0]
@@ -1215,14 +1257,27 @@ class MemoryService:
             if not ids or matrix is None or not matrix.size:
                 return []
             sims = self._cosine(matrix, query_vec)
+            if batch is not None and len(batch.importance) == len(ids):
+                # Exact hybrid score for every memory, with array maths; the
+                # pool is then the true top by score, not just by similarity.
+                ranking = self._hybrid_scores(sims, batch, now)
+            else:
+                ranking = sims  # store gave vectors only: pool by similarity
             pool = min(len(ids), max(k * self.config.candidate_pool_factor, self.config.min_candidate_pool))
             if pool < len(ids):
-                top = np.argpartition(-sims, pool - 1)[:pool]
+                top = np.argpartition(-ranking, pool - 1)[:pool]
             else:
                 top = np.arange(len(ids))
+            fetched = self._fetch_items([ids[int(idx)] for idx in top])
             for idx in top:
-                item = self.store.get(ids[int(idx)])
+                item = fetched.get(ids[int(idx)])
                 if item is None or item.archived:
+                    continue
+                # Re-check the filters on the loaded item, so the result is the
+                # same whichever store applied them.
+                if kind_set is not None and item.kind not in kind_set:
+                    continue
+                if tag_set is not None and not tag_set.issubset({t.lower() for t in (item.tags or [])}):
                     continue
                 candidates.append(self._score(item, float(sims[int(idx)]), now))
         else:

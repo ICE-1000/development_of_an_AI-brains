@@ -27,7 +27,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from ai_brains.domain import MemoryItem, MemoryKind
-from ai_brains.ports import MemoryStore
+from ai_brains.ports import MemoryStore, VectorBatch
 
 __all__ = ["PostgresMemoryStore", "MIGRATIONS"]
 
@@ -253,6 +253,16 @@ class PostgresMemoryStore(MemoryStore):
             row = cur.fetchone()
         return self._row_to_item(row) if row else None
 
+    def get_many(self, ids: Iterable[str]) -> builtins.list[MemoryItem]:
+        """Fetch several items in one query; missing ids are skipped."""
+        wanted = builtins.list(dict.fromkeys(str(i) for i in ids))
+        if not wanted:
+            return []
+        with self._lock, self.conn.cursor() as cur:
+            cur.execute(f"SELECT {_COLUMNS} FROM memory_items WHERE id = ANY(%s)", (wanted,))
+            rows = cur.fetchall()
+        return [self._row_to_item(r) for r in rows]
+
     def update(self, item: MemoryItem) -> None:
         with self._lock, self.conn.cursor() as cur:
             cur.execute(
@@ -288,42 +298,80 @@ class PostgresMemoryStore(MemoryStore):
         namespaces: builtins.list[str],
         *,
         embedder_id: str | None = None,
+        kinds: Iterable[str] | None = None,
+        tags: Iterable[str] | None = None,
     ) -> tuple[builtins.list[str], np.ndarray]:
         """Return ids and a float32 matrix of active embeddings.
 
         Only non-archived items with an embedding are returned. When
         ``embedder_id`` is given, only vectors from that embedder are returned.
-        Vectors whose dimension differs from the dominant one are skipped, so a
-        partially migrated namespace never yields a ragged matrix.
+        ``kinds`` keeps only items of those kinds; ``tags`` keeps only items
+        carrying every given tag, compared case-insensitively. Both filters run
+        in SQL. Vectors whose dimension differs from the dominant one are
+        skipped, so a partially migrated namespace never yields a ragged matrix.
         """
+        batch = self.vector_batch(namespaces, embedder_id=embedder_id, kinds=kinds, tags=tags)
+        return batch.ids, batch.matrix
+
+    def vector_batch(
+        self,
+        namespaces: builtins.list[str],
+        *,
+        embedder_id: str | None = None,
+        kinds: Iterable[str] | None = None,
+        tags: Iterable[str] | None = None,
+    ) -> VectorBatch:
+        """Like :meth:`vectors`, plus each row's importance and last access time."""
         if not namespaces:
-            return [], np.zeros((0, 0), dtype=np.float32)
+            return VectorBatch.empty()
         query = (
-            "SELECT id, embedding, embedding_dim FROM memory_items "
+            "SELECT id, embedding, embedding_dim, importance, "
+            "EXTRACT(EPOCH FROM last_accessed_at)::float8 AS last_accessed "
+            "FROM memory_items "
             "WHERE namespace = ANY(%s) AND archived = FALSE AND embedding IS NOT NULL"
         )
         params: builtins.list[Any] = [builtins.list(namespaces)]
         if embedder_id is not None:
             query += " AND embedder_id = %s"
             params.append(embedder_id)
-        query += " ORDER BY id"
+        kind_values = sorted(
+            {str(getattr(k, "value", k)).strip().lower() for k in (kinds or ())} - {""}
+        )
+        if kind_values:
+            query += " AND kind = ANY(%s)"
+            params.append(kind_values)
+        tag_values = sorted(
+            {str(t).strip().lower() for t in (tags or ()) if t is not None} - {""}
+        )
+        for tag in tag_values:
+            query += (
+                " AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(tags::jsonb) AS t(tag)"
+                " WHERE lower(t.tag) = %s)"
+            )
+            params.append(tag)
+        # No ORDER BY: sorting rows that carry the embeddings makes the server
+        # spill to disk. Binary results avoid hex-encoding every vector.
         with self._lock, self.conn.cursor() as cur:
-            cur.execute(query, params)
+            cur.execute(query, params, binary=True)
             rows = cur.fetchall()
+        rows.sort(key=lambda r: r["id"])
 
-        decoded: builtins.list[tuple[str, np.ndarray]] = []
+        decoded: builtins.list[tuple[dict[str, Any], np.ndarray]] = []
         for row in rows:
             vec = _decode_embedding(row["embedding"], row["embedding_dim"])
             if vec is not None and vec.shape[0] > 0:
-                decoded.append((row["id"], vec))
+                decoded.append((row, vec))
         if not decoded:
-            return [], np.zeros((0, 0), dtype=np.float32)
+            return VectorBatch.empty()
 
         dim = Counter(v.shape[0] for _, v in decoded).most_common(1)[0][0]
-        kept = [(i, v) for i, v in decoded if v.shape[0] == dim]
-        ids = [i for i, _ in kept]
-        matrix = np.vstack([v for _, v in kept]).astype(np.float32, copy=False)
-        return ids, matrix
+        kept = [(r, v) for r, v in decoded if v.shape[0] == dim]
+        return VectorBatch(
+            ids=[str(r["id"]) for r, _ in kept],
+            matrix=np.vstack([v for _, v in kept]).astype(np.float32, copy=False),
+            importance=np.array([float(r["importance"]) for r, _ in kept], dtype=np.float64),
+            last_accessed=np.array([float(r["last_accessed"]) for r, _ in kept], dtype=np.float64),
+        )
 
     def delete_namespace(self, namespace: str) -> int:
         with self._lock, self.conn.cursor() as cur:

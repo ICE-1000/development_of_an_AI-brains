@@ -18,7 +18,8 @@ import builtins
 import json
 import sqlite3
 import threading
-from collections import Counter
+from dataclasses import dataclass
+from collections import Counter, OrderedDict
 from collections.abc import Iterable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +28,7 @@ from typing import Any
 import numpy as np
 
 from ai_brains.domain import MemoryItem, MemoryKind
+from ai_brains.ports import VectorBatch
 
 __all__ = ["SQLiteMemoryStore"]
 
@@ -137,6 +139,33 @@ def _decode_embedding(blob: Any, dim: int | None) -> np.ndarray | None:
     return arr.copy()
 
 
+#: Ids per query in get_many, comfortably below SQLite's bound-parameter limit.
+_ID_CHUNK = 500
+
+#: Columns that decide whether an item belongs in a vector batch, or change its
+#: vector. An update that changes any of them invalidates the vector cache.
+_BATCH_KEY_COLUMNS = ("namespace", "kind", "tags", "archived", "embedder_id", "embedding")
+
+
+@dataclass
+class _CachedBatch:
+    batch: VectorBatch
+    index: dict[str, int]
+    data_version: int
+
+
+def _kind_values(kinds: Iterable[Any] | None) -> builtins.list[str]:
+    """Normalise a kinds filter (enum members or strings) to stored values."""
+    values = (str(getattr(k, "value", k)).strip().lower() for k in (kinds or ()))
+    return sorted({v for v in values if v})
+
+
+def _tag_values(tags: Iterable[Any] | None) -> builtins.list[str]:
+    """Normalise a tags filter to distinct, lowercase, non-empty strings."""
+    values = (str(t).strip().lower() for t in (tags or ()) if t is not None)
+    return sorted({v for v in values if v})
+
+
 def _encode_tags(tags: Iterable[str] | None) -> str:
     if not tags:
         return "[]"
@@ -165,8 +194,18 @@ def _decode_tags(raw: Any) -> builtins.list[str]:
 class SQLiteMemoryStore:
     """``MemoryStore`` implementation on top of a local SQLite database."""
 
-    def __init__(self, path: str, *, auto_migrate: bool = True) -> None:
+    def __init__(
+        self, path: str, *, auto_migrate: bool = True, vector_cache_size: int = 4
+    ) -> None:
+        """Open (and by default migrate) the database at ``path``.
+
+        ``vector_cache_size`` is how many vector batches (one per distinct
+        namespaces/embedder/filter combination) are kept in memory between
+        queries; ``0`` disables the cache. See :meth:`vector_batch`.
+        """
         self.path = str(path)
+        self._vector_cache_size = max(0, int(vector_cache_size))
+        self._vector_cache: OrderedDict[tuple[Any, ...], _CachedBatch] = OrderedDict()
         if self.path != ":memory:" and not self.path.startswith("file:"):
             parent = Path(self.path).expanduser().resolve().parent
             parent.mkdir(parents=True, exist_ok=True)
@@ -298,6 +337,7 @@ class SQLiteMemoryStore:
                 )
             except sqlite3.IntegrityError as exc:
                 raise ValueError(f"memory item {item.id!r} already exists") from exc
+            self._vector_cache.clear()
 
     def get(self, id: str) -> MemoryItem | None:
         with self._lock:
@@ -306,46 +346,151 @@ class SQLiteMemoryStore:
             ).fetchone()
         return self._row_to_item(row) if row is not None else None
 
+    def get_many(self, ids: Iterable[str]) -> builtins.list[MemoryItem]:
+        """Fetch several items in as few queries as possible; missing ids are skipped."""
+        wanted = list(dict.fromkeys(str(i) for i in ids))
+        items: builtins.list[MemoryItem] = []
+        for start in range(0, len(wanted), _ID_CHUNK):
+            chunk = wanted[start:start + _ID_CHUNK]
+            marks = ", ".join("?" for _ in chunk)
+            with self._lock:
+                rows = self.conn.execute(
+                    f"SELECT {_SELECT_COLUMNS} FROM memory_items WHERE id IN ({marks})", chunk
+                ).fetchall()
+            items.extend(self._row_to_item(r) for r in rows)
+        return items
+
     def update(self, item: MemoryItem) -> None:
         params = self._params(item)
         assignments = ", ".join(f"{c} = :{c}" for c in _COLUMNS if c != "id")
         with self._lock:
+            before = None
+            if self._vector_cache:
+                cur = self.conn.cursor()
+                cur.row_factory = None
+                before = cur.execute(
+                    f"SELECT {', '.join(_BATCH_KEY_COLUMNS)} FROM memory_items WHERE id = ?",
+                    (item.id,),
+                ).fetchone()
             cur = self.conn.execute(
                 f"UPDATE memory_items SET {assignments} WHERE id = :id", params
             )
-        if cur.rowcount == 0:
-            raise KeyError(f"memory item {item.id!r} not found")
+            if cur.rowcount == 0:
+                raise KeyError(f"memory item {item.id!r} not found")
+            if self._vector_cache:
+                after = tuple(params[c] for c in _BATCH_KEY_COLUMNS)
+                if before is None or tuple(before) != after:
+                    # Batch membership or a vector may have changed.
+                    self._vector_cache.clear()
+                else:
+                    # Only scoring scalars changed (e.g. a retrieval touch):
+                    # patch them into the cached batches instead of reloading.
+                    accessed = _utc(item.last_accessed_at or item.created_at).timestamp()
+                    for cached in self._vector_cache.values():
+                        row = cached.index.get(item.id)
+                        if row is not None:
+                            cached.batch.importance[row] = float(item.importance)
+                            cached.batch.last_accessed[row] = accessed
 
     def delete(self, id: str) -> None:
         with self._lock:
             self.conn.execute("DELETE FROM memory_items WHERE id = ?", (id,))
+            self._vector_cache.clear()
 
     def vectors(
         self,
         namespaces: builtins.list[str],
         *,
         embedder_id: str | None = None,
+        kinds: Iterable[str] | None = None,
+        tags: Iterable[str] | None = None,
     ) -> tuple[builtins.list[str], np.ndarray]:
         """Return ids and a 2-D float32 matrix of non-archived embeddings.
 
         Only vectors of a single dimension are returned. When ``embedder_id`` is
         given, only vectors produced by that embedder are considered; otherwise
         the most common dimension wins and mismatched vectors are skipped.
+        ``kinds`` keeps only items of those kinds. ``tags`` keeps only items
+        carrying every given tag, compared case-insensitively (SQLite folds
+        ASCII letters only). Both filters run in SQL, so filtered retrieval
+        never loads full items.
+        """
+        batch = self.vector_batch(namespaces, embedder_id=embedder_id, kinds=kinds, tags=tags)
+        return batch.ids, batch.matrix
+
+    def vector_batch(
+        self,
+        namespaces: builtins.list[str],
+        *,
+        embedder_id: str | None = None,
+        kinds: Iterable[str] | None = None,
+        tags: Iterable[str] | None = None,
+    ) -> VectorBatch:
+        """Like :meth:`vectors`, plus each row's importance and last access time.
+
+        Recent batches are cached in memory, so repeated retrieval does not
+        re-read every vector from disk. The cache is cleared by this store's
+        adds and deletes, patched in place by updates that only change
+        importance or access time, and discarded whenever another connection
+        or process commits to the database (``PRAGMA data_version``). The
+        returned matrix is read-only because it may be shared.
         """
         if not namespaces:
-            return [], np.zeros((0, 0), dtype=np.float32)
+            return VectorBatch.empty()
+        key = (
+            tuple(sorted(set(namespaces))),
+            embedder_id,
+            tuple(_kind_values(kinds)),
+            tuple(_tag_values(tags)),
+        )
+        with self._lock:
+            version = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            cached = self._vector_cache.get(key)
+            if cached is not None and cached.data_version == version:
+                self._vector_cache.move_to_end(key)
+                return cached.batch
+            if cached is not None:
+                self._vector_cache.clear()  # another connection wrote
+            batch = self._load_vector_batch(namespaces, embedder_id, kinds, tags)
+            batch.matrix.setflags(write=False)
+            if self._vector_cache_size:
+                index = {memory_id: row for row, memory_id in enumerate(batch.ids)}
+                self._vector_cache[key] = _CachedBatch(batch, index, version)
+                while len(self._vector_cache) > self._vector_cache_size:
+                    self._vector_cache.popitem(last=False)
+            return batch
+
+    def _load_vector_batch(
+        self,
+        namespaces: builtins.list[str],
+        embedder_id: str | None,
+        kinds: Iterable[str] | None,
+        tags: Iterable[str] | None,
+    ) -> VectorBatch:
         ns_marks = ", ".join("?" for _ in namespaces)
+        # Unix seconds computed by SQLite, so Python never parses timestamps.
         sql = (
-            "SELECT id, embedding, embedding_dim FROM memory_items "
+            "SELECT id, embedding, embedding_dim, importance, "
+            "(julianday(last_accessed_at) - 2440587.5) * 86400.0 FROM memory_items "
             f"WHERE namespace IN ({ns_marks}) AND archived = 0 AND embedding IS NOT NULL"
         )
         args: builtins.list[Any] = list(namespaces)
         if embedder_id is not None:
             sql += " AND embedder_id = ?"
             args.append(embedder_id)
+        kind_values = _kind_values(kinds)
+        if kind_values:
+            sql += f" AND kind IN ({', '.join('?' for _ in kind_values)})"
+            args.extend(kind_values)
+        for tag in _tag_values(tags):
+            sql += (
+                " AND EXISTS (SELECT 1 FROM json_each(memory_items.tags)"
+                " WHERE lower(json_each.value) = ?)"
+            )
+            args.append(tag)
         with self._lock:
             cur = self.conn.cursor()
-            cur.row_factory = None  # plain tuples: (id, embedding, embedding_dim)
+            cur.row_factory = None  # plain tuples
             rows = cur.execute(sql, args).fetchall()
         # Sort in Python: an SQL ORDER BY would sort the embedding blobs too.
         rows.sort(key=lambda r: r[0])
@@ -353,29 +498,31 @@ class SQLiteMemoryStore:
         # Keep rows whose blob length matches their recorded dimension
         # (anything else is corrupt or truncated and is treated as missing).
         valid = [
-            (str(rid), blob, int(dim))
-            for rid, blob, dim in rows
-            if blob is not None and dim and len(blob) == int(dim) * 4
+            row for row in rows if row[1] is not None and row[2] and len(row[1]) == int(row[2]) * 4
         ]
         if not valid:
-            return [], np.zeros((0, 0), dtype=np.float32)
-
-        target_dim = Counter(dim for _, _, dim in valid).most_common(1)[0][0]
-        chosen = [(rid, blob) for rid, blob, dim in valid if dim == target_dim]
-        ids = [rid for rid, _ in chosen]
+            return VectorBatch.empty()
+        target_dim = Counter(int(row[2]) for row in valid).most_common(1)[0][0]
+        chosen = [row for row in valid if int(row[2]) == target_dim]
         # Decode every vector in one pass instead of one array per row.
         matrix = (
-            np.frombuffer(b"".join(bytes(blob) for _, blob in chosen), dtype=np.float32)
+            np.frombuffer(b"".join(bytes(row[1]) for row in chosen), dtype=np.float32)
             .reshape(len(chosen), target_dim)
             .copy()
         )
-        return ids, matrix
+        return VectorBatch(
+            ids=[str(row[0]) for row in chosen],
+            matrix=matrix,
+            importance=np.fromiter((row[3] for row in chosen), dtype=np.float64, count=len(chosen)),
+            last_accessed=np.fromiter((row[4] for row in chosen), dtype=np.float64, count=len(chosen)),
+        )
 
     def delete_namespace(self, namespace: str) -> int:
         with self._lock:
             cur = self.conn.execute(
                 "DELETE FROM memory_items WHERE namespace = ?", (namespace,)
             )
+            self._vector_cache.clear()
         return int(cur.rowcount)
 
     def count(self, namespace: str, include_archived: bool = False) -> int:
